@@ -9,10 +9,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs
 
+MIN_UPLOAD_THREADS = 1
+MAX_UPLOAD_THREADS = 8
+MIN_UPLOAD_BATCH_SIZE = 1
+MAX_UPLOAD_BATCH_SIZE = 64
+
 
 def number(env, name, default, integer=False):
     try:
-        value = int(env.get(name, default)) if integer else float(env.get(name, default))
+        raw = env.get(name, default)
+        if isinstance(raw, bool):
+            raise ValueError
+        value = int(raw) if integer else float(raw)
         if not math.isfinite(value) or value <= 0:
             raise ValueError
         return value
@@ -35,6 +43,8 @@ class Config:
     retry_base: float = 5
     retry_max: float = 3600
     shutdown_timeout: float = 120
+    upload_threads: int = 2
+    upload_batch_size: int = 4
     log_level: str = 'INFO'
 
     @property
@@ -98,11 +108,19 @@ class Config:
             retry_base=number(env, 'RETRY_BASE', 5),
             retry_max=number(env, 'RETRY_MAX', 3600),
             shutdown_timeout=number(env, 'SHUTDOWN_TIMEOUT', 120),
+            upload_threads=number(env, 'UPLOAD_THREADS', 2, integer=True),
+            upload_batch_size=number(env, 'UPLOAD_BATCH_SIZE', 4, integer=True),
         )
         if config.stability_timeout < config.stable_seconds:
             raise ValueError('STABILITY_TIMEOUT must be at least STABLE_SECONDS')
         if config.retry_max < config.retry_base:
             raise ValueError('RETRY_MAX must be at least RETRY_BASE')
+        if not MIN_UPLOAD_THREADS <= config.upload_threads <= MAX_UPLOAD_THREADS:
+            raise ValueError(
+                f'UPLOAD_THREADS must be between {MIN_UPLOAD_THREADS} and {MAX_UPLOAD_THREADS}')
+        if not MIN_UPLOAD_BATCH_SIZE <= config.upload_batch_size <= MAX_UPLOAD_BATCH_SIZE:
+            raise ValueError(
+                f'UPLOAD_BATCH_SIZE must be between {MIN_UPLOAD_BATCH_SIZE} and {MAX_UPLOAD_BATCH_SIZE}')
         try:
             state_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryFile(dir=state_dir) as probe:

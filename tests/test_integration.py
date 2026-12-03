@@ -34,7 +34,11 @@ class IntegrationTests(unittest.TestCase):
         store = StateStore(self.root / 'state.db')
         self.addCleanup(store.close)
         client = Mock()
-        client.upload.side_effect = lambda target, **kwargs: {Path(target).as_posix(): 'key'}
+        client.upload.side_effect = lambda target, **kwargs: (
+            {Path(p).as_posix(): 'key' for p in target}
+            if isinstance(target, dict)
+            else {Path(target).as_posix(): 'key'}
+        )
         processor = FileProcessor(client, store, stable_seconds=0)
         worker = Thread(target=processor.run, daemon=True)
         supervisor = WatchSupervisor(photos, processor.submit, poll_interval=0.05)
@@ -72,3 +76,59 @@ class IntegrationTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 upload_file(client, photo, stable_seconds=0)
         self.assertTrue(photo.exists())
+
+    def test_real_gpmc_concurrent_batch_partial_failure_records_each_file_independently(self):
+        previous = signal.getsignal(signal.SIGINT)
+        try:
+            from gpmc import Client
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        photos = [self.root / f'img_{i}.jpg' for i in range(3)]
+        for idx, file_path in enumerate(photos):
+            file_path.write_bytes(f'image-data-{idx}'.encode())
+
+        store = StateStore(self.root / 'batch.db')
+        self.addCleanup(store.close)
+        client = Client(auth_data=FAKE_AUTH, log_level='CRITICAL')
+
+        def fake_upload_file(path, *args, **kwargs):
+            callback = kwargs.get('progress_callback')
+            if path.name == 'img_1.jpg':
+                raise ConnectionError('simulated network failure')
+            if callback:
+                callback({
+                    'phase': 'uploading',
+                    'path': path.as_posix(),
+                    'filename': path.name,
+                    'bytes_completed': path.stat().st_size,
+                    'bytes_total': path.stat().st_size,
+                })
+                callback({
+                    'phase': 'complete',
+                    'path': path.as_posix(),
+                    'filename': path.name,
+                    'bytes_completed': path.stat().st_size,
+                    'bytes_total': path.stat().st_size,
+                })
+            return {path.absolute().as_posix(): f'key-{path.name}'}
+
+        processor = FileProcessor(
+            client, store, delete_after_upload=True, stable_seconds=0,
+            retry_base=60, retry_max=60, upload_threads=2, upload_batch_size=3,
+        )
+        for file_path in photos:
+            processor.submit(file_path)
+
+        with patch.object(client, '_upload_file', side_effect=fake_upload_file):
+            self.assertTrue(processor.process_once())
+
+        self.assertFalse(photos[0].exists())
+        self.assertTrue(photos[1].exists())
+        self.assertFalse(photos[2].exists())
+        self.assertEqual(store.get(photos[0])['status'], 'done')
+        self.assertEqual(store.get(photos[0])['media_key'], 'key-img_0.jpg')
+        self.assertEqual(store.get(photos[1])['status'], 'pending')
+        self.assertEqual(store.get(photos[1])['attempts'], 1)
+        self.assertIsNone(store.get(photos[1])['media_key'])
+        self.assertEqual(store.get(photos[2])['status'], 'done')
+        self.assertEqual(store.get(photos[2])['media_key'], 'key-img_2.jpg')
