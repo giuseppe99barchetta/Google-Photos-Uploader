@@ -1,11 +1,12 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from script_gphoto import FileProcessor
-from upload_state import StateStore
+from upload_state import CURRENT_SCHEMA_VERSION, StateStore
 
 
 class DurableQueueTests(unittest.TestCase):
@@ -195,3 +196,87 @@ class DurableQueueTests(unittest.TestCase):
         self.processor.process_once()
         self.assertTrue(self.path.exists())
         self.client.upload.assert_not_called()
+
+    def test_fresh_database_starts_at_current_schema_without_backup(self):
+        self.assertEqual(self.store.schema_version(), CURRENT_SCHEMA_VERSION)
+        backups = list(self.database.parent.glob('state.backup-*.db'))
+        self.assertEqual(backups, [])
+
+    def test_v1_database_is_backed_up_and_migrated_preserving_all_rows(self):
+        v1_db = Path(self.temp.name) / 'legacy.db'
+        conn = sqlite3.connect(str(v1_db))
+        with conn:
+            conn.execute('''CREATE TABLE jobs (
+                path TEXT PRIMARY KEY, signature TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', media_key TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt REAL NOT NULL DEFAULT 0, last_error TEXT
+            )''')
+            conn.execute('CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)')
+            conn.execute(
+                'INSERT INTO jobs(path, signature, status, media_key, attempts, next_attempt, last_error)'
+                ' VALUES (?, ?, ?, ?, ?, ?, ?)',
+                ('/photos/done.jpg', json.dumps([1, 2, 100, 3, 999]), 'done', 'mk-done', 0, 0, None),
+            )
+            conn.execute(
+                'INSERT INTO jobs(path, signature, status, media_key, attempts, next_attempt, last_error)'
+                ' VALUES (?, ?, ?, ?, ?, ?, ?)',
+                ('/photos/cleanup.jpg', json.dumps([1, 3, 200, 4]), 'pending', 'mk-clean', 1, 0, 'OSError'),
+            )
+            conn.execute(
+                'INSERT INTO jobs(path, signature, status, media_key, attempts, next_attempt, last_error)'
+                ' VALUES (?, ?, ?, ?, ?, ?, ?)',
+                ('/photos/failed.jpg', json.dumps([1, 4, 300, 5]), 'failed', None, 5, 9999999999, 'Timeout'),
+            )
+        conn.close()
+
+        upgraded = StateStore(v1_db)
+        self.addCleanup(upgraded.close)
+        self.assertEqual(upgraded.schema_version(), CURRENT_SCHEMA_VERSION)
+
+        backups = list(v1_db.parent.glob('legacy.backup-v1-to-v2-*.db'))
+        self.assertEqual(len(backups), 1)
+        backup_conn = sqlite3.connect(str(backups[0]))
+        self.addCleanup(backup_conn.close)
+        backup_cols = {row[1] for row in backup_conn.execute('PRAGMA table_info(jobs)').fetchall()}
+        self.assertNotIn('result_status', backup_cols)
+        # Backup captured the original 5-field signature before signature_fields migration ran.
+        old_sig = backup_conn.execute(
+            "SELECT signature FROM jobs WHERE path='/photos/done.jpg'"
+        ).fetchone()[0]
+        self.assertEqual(len(json.loads(old_sig)), 5)
+
+        # All rows survived migration and 5-field signatures were trimmed to 4 fields.
+        done_row = upgraded.get('/photos/done.jpg')
+        self.assertEqual(done_row['status'], 'done')
+        self.assertEqual(done_row['media_key'], 'mk-done')
+        self.assertEqual(len(json.loads(done_row['signature'])), 4)
+        self.assertEqual(upgraded.get('/photos/cleanup.jpg')['media_key'], 'mk-clean')
+        self.assertEqual(upgraded.get('/photos/failed.jpg')['status'], 'failed')
+
+        # Reopening an already-migrated database must not create another backup.
+        upgraded.close()
+        reopened = StateStore(v1_db)
+        self.addCleanup(reopened.close)
+        self.assertEqual(len(list(v1_db.parent.glob('legacy.backup-v1-to-v2-*.db'))), 1)
+
+    def test_next_jobs_respects_limit_order_and_mark_uploaded_requires_pending(self):
+        with self.assertRaises(ValueError):
+            self.store.next_jobs(0)
+        paths = [Path(self.temp.name) / f'p{i}.jpg' for i in range(4)]
+        for idx, file_path in enumerate(paths):
+            file_path.write_bytes(f'photo-{idx}'.encode())
+            self.store.enqueue(file_path, [1, idx + 10, 10, 100 + idx])
+        batch = self.store.next_jobs(2)
+        self.assertEqual([row['path'] for row in batch], [str(paths[0]), str(paths[1])])
+
+        # mark_uploaded must refuse to overwrite a job that is no longer pending.
+        job0 = batch[0]
+        self.store.complete(job0['path'], job0['signature'], duration=1.25, result_status='uploaded')
+        completed = self.store.get(job0['path'])
+        self.assertEqual(completed['status'], 'done')
+        self.assertEqual(completed['result_status'], 'uploaded')
+        self.assertAlmostEqual(completed['upload_duration'], 1.25)
+        self.assertIsNotNone(completed['completed_at'])
+        self.assertFalse(self.store.mark_uploaded(job0, [1, 10, 10, 100], 'stale-key'))
+        self.assertIsNone(self.store.get(job0['path'])['media_key'])
