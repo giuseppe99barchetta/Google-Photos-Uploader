@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from test_config import FAKE_AUTH
 
-from script_gphoto import FileProcessor, WatchSupervisor, discover_files, upload_file
+from script_gphoto import FileProcessor, WatchSupervisor, discover_files
 from upload_state import StateStore
 
 
@@ -71,11 +71,19 @@ class IntegrationTests(unittest.TestCase):
             signal.signal(signal.SIGINT, previous)
         photo = self.root / 'photo.jpg'
         photo.write_bytes(b'photo')
+        store = StateStore(self.root / 'state.db')
+        self.addCleanup(store.close)
         client = Client(auth_data=FAKE_AUTH, log_level='CRITICAL')
+        processor = FileProcessor(client, store, delete_after_upload=True, stable_seconds=0)
+        processor.submit(photo)
         with patch.object(client, '_upload_file', side_effect=ConnectionError('offline')):
-            with self.assertRaises(RuntimeError):
-                upload_file(client, photo, stable_seconds=0)
+            processor.process_once()
         self.assertTrue(photo.exists())
+        job = store.get(photo)
+        self.assertEqual(job['status'], 'pending')
+        self.assertEqual(job['attempts'], 1)
+        self.assertEqual(job['last_error'], 'RuntimeError')
+        self.assertIsNone(job['media_key'])
 
     def test_real_gpmc_concurrent_batch_partial_failure_records_each_file_independently(self):
         previous = signal.getsignal(signal.SIGINT)

@@ -1,25 +1,20 @@
 import os
 import tempfile
 import unittest
-from functools import partial
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock, patch
 
 from watchdog.events import FileCreatedEvent, FileMovedEvent
 
 from script_gphoto import (
-    FileChangedError,
     FileProcessor,
     PhotoHandler,
     discover_files,
-    wait_until_stable,
-)
-from script_gphoto import (
-    upload_file as real_upload_file,
+    file_signature,
+    wait_until_stable_batch,
 )
 from upload_state import StateStore
-
-upload_file = partial(real_upload_file, stable_seconds=0)
 
 
 class UploadSafetyTests(unittest.TestCase):
@@ -29,58 +24,77 @@ class UploadSafetyTests(unittest.TestCase):
         self.path = Path(self.temp.name) / 'photo.jpg'
         self.path.write_bytes(b'original photo')
 
+    def run_single(self, client, delete_after_upload=False):
+        store = StateStore(':memory:')
+        self.addCleanup(store.close)
+        processor = FileProcessor(
+            client, store, delete_after_upload=delete_after_upload, stable_seconds=0)
+        processor.submit(self.path)
+        processor.process_once()
+        return store.get(self.path)
+
     def test_exception_preserves_original(self):
         client = Mock()
         client.upload.side_effect = ConnectionError('offline')
-        with self.assertRaises(ConnectionError):
-            upload_file(client, self.path)
+        job = self.run_single(client, delete_after_upload=True)
+        self.assertEqual(job['status'], 'pending')
+        self.assertEqual(job['last_error'], 'ConnectionError')
         self.assertEqual(self.path.read_bytes(), b'original photo')
 
     def test_unconfirmed_result_preserves_original(self):
         for result in ({}, None, {'other.jpg': 'key'}, {self.path.as_posix(): ''}):
             with self.subTest(result=result):
-                with self.assertRaises(RuntimeError):
-                    upload_file(Mock(upload=Mock(return_value=result)), self.path)
+                job = self.run_single(Mock(upload=Mock(return_value=result)), delete_after_upload=True)
+                self.assertEqual(job['status'], 'pending')
+                self.assertEqual(job['last_error'], 'RuntimeError')
+                self.assertIsNone(job['media_key'])
                 self.assertTrue(self.path.exists())
 
     def test_success_preserves_original_by_default(self):
         client = Mock(upload=Mock(return_value={self.path.as_posix(): 'media-key'}))
-        self.assertEqual(upload_file(client, self.path), 'media-key')
+        job = self.run_single(client)
+        self.assertEqual(job['status'], 'done')
+        self.assertEqual(job['media_key'], 'media-key')
         self.assertTrue(self.path.exists())
 
     def test_confirmed_success_can_delete_original(self):
         client = Mock(upload=Mock(return_value={self.path.as_posix(): 'media-key'}))
-        store = StateStore(':memory:')
-        self.addCleanup(store.close)
-        processor = FileProcessor(client, store, delete_after_upload=True, stable_seconds=0)
-        processor.submit(self.path)
-        processor.process_once()
+        job = self.run_single(client, delete_after_upload=True)
+        self.assertEqual(job['status'], 'done')
         self.assertFalse(self.path.exists())
 
     def test_file_changed_during_upload_is_retained(self):
         def upload(**kwargs):
             self.path.write_bytes(b'new larger photo still being copied')
             return {self.path.as_posix(): 'media-key'}
-        with self.assertRaises(FileChangedError):
-            upload_file(Mock(upload=upload), self.path)
+        job = self.run_single(Mock(upload=upload), delete_after_upload=True)
+        self.assertEqual(job['status'], 'pending')
+        self.assertEqual(job['last_error'], 'FileChangedError')
+        self.assertIsNone(job['media_key'])
         self.assertEqual(self.path.read_bytes(), b'new larger photo still being copied')
 
     def test_unstable_file_times_out_without_upload(self):
-        with self.assertRaises(TimeoutError):
-            wait_until_stable(self.path, stable_seconds=10, timeout=0.01)
+        candidates = [({'path': str(self.path)}, self.path, file_signature(self.path))]
+        ready, _, failed = wait_until_stable_batch(candidates, stable_seconds=10, stability_timeout=0.01)
+        self.assertEqual(ready, [])
+        self.assertEqual(len(failed), 1)
+        self.assertIsInstance(failed[0][1], TimeoutError)
         self.assertTrue(self.path.exists())
 
     def test_empty_file_is_not_ready(self):
         self.path.write_bytes(b'')
-        with self.assertRaises(TimeoutError):
-            wait_until_stable(self.path, stable_seconds=0, timeout=0.01)
+        candidates = [({'path': str(self.path)}, self.path, file_signature(self.path))]
+        ready, _, failed = wait_until_stable_batch(candidates, stable_seconds=0, stability_timeout=0.01)
+        self.assertEqual(ready, [])
+        self.assertEqual(len(failed), 1)
+        self.assertIsInstance(failed[0][1], TimeoutError)
 
     def test_stability_wait_can_be_cancelled(self):
-        from threading import Event
         stop = Event()
         stop.set()
+        candidates = [({'path': str(self.path)}, self.path, file_signature(self.path))]
         with self.assertRaises(InterruptedError):
-            wait_until_stable(self.path, stop_event=stop)
+            wait_until_stable_batch(candidates, stop_event=stop)
 
     def test_each_copy_change_restarts_the_stability_window(self):
         clock = [0.0]
@@ -93,8 +107,12 @@ class UploadSafetyTests(unittest.TestCase):
                 self.path.write_bytes(self.path.read_bytes() + b'next chunk')
 
         stop.wait.side_effect = advance
+        candidates = [({'path': str(self.path)}, self.path, file_signature(self.path))]
         with patch('script_gphoto.time.monotonic', side_effect=lambda: clock[0]):
-            wait_until_stable(self.path, stable_seconds=2, timeout=10, stop_event=stop)
+            ready, _, failed = wait_until_stable_batch(
+                candidates, stable_seconds=2, stability_timeout=10, stop_event=stop)
+        self.assertEqual(len(ready), 1)
+        self.assertEqual(failed, [])
         self.assertEqual(clock[0], 4)
         self.assertEqual(stop.wait.call_count, 4)
 
@@ -172,12 +190,15 @@ class UploadSafetyTests(unittest.TestCase):
             stop.wait.assert_not_called()
             self.assertEqual(store.get(self.path)['status'], 'done')
             self.assertEqual(processor.first_seen, {})
-            # A file changed after submission still waits the full window.
+            # A file changed after submission is requeued and still waits the full window.
             self.path.write_bytes(b'changed photo, longer')
             processor.submit(self.path)
             self.path.write_bytes(b'changed again, much longer photo')
             clock[0] += 6
-            processor.process_once()
+            self.assertTrue(processor.process_once())
+            self.assertEqual(store.get(self.path)['status'], 'pending')
+            self.assertTrue(processor.process_once())
+            self.assertEqual(store.get(self.path)['status'], 'done')
         self.assertGreaterEqual(sum(call.args[0] for call in stop.wait.call_args_list), 5)
 
     def test_rename_to_supported_extension_is_submitted(self):

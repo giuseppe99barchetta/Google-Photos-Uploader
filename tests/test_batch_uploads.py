@@ -6,9 +6,9 @@ from threading import Barrier, Event
 from unittest.mock import Mock, patch
 
 from script_gphoto import (
-    BatchProgressTracker,
     FileProcessor,
     file_signature,
+    make_progress_callback,
     wait_until_stable_batch,
 )
 from upload_state import StateStore
@@ -58,7 +58,7 @@ class BatchUploadTests(unittest.TestCase):
         for photo in photos:
             row = self.store.get(photo)
             self.assertEqual(row['status'], 'done')
-            self.assertEqual(row['result_status'], 'uploaded')
+            self.assertEqual(row['media_key'], f'key-{photo.name}')
             self.assertTrue(photo.exists())
 
     def test_progress_callback_complete_cannot_confirm_without_return_dict(self):
@@ -110,20 +110,20 @@ class BatchUploadTests(unittest.TestCase):
             retry_base=60, retry_max=60, upload_batch_size=4)
         for photo in (p1, p2, p3, p4):
             processor.submit(photo)
-        processor.process_once()
+        with self.assertLogs('gphotos_uploader', level='INFO') as logs:
+            processor.process_once()
 
         self.assertFalse(p1.exists())
         self.assertTrue(p2.exists())
         self.assertTrue(p3.exists())
         self.assertFalse(p4.exists())
         self.assertEqual(self.store.get(p1)['status'], 'done')
-        self.assertEqual(self.store.get(p1)['result_status'], 'uploaded')
         self.assertEqual(self.store.get(p2)['status'], 'pending')
         self.assertEqual(self.store.get(p2)['attempts'], 1)
         self.assertEqual(self.store.get(p3)['status'], 'pending')
         self.assertEqual(self.store.get(p3)['attempts'], 1)
         self.assertEqual(self.store.get(p4)['status'], 'done')
-        self.assertEqual(self.store.get(p4)['result_status'], 'skipped')
+        self.assertTrue(any(f'file={p4} status=duplicate' in msg for msg in logs.output))
 
     def test_batch_exception_retries_all_files_and_preserves_originals(self):
         photos = [self.make_photo(f'fail_{i}.jpg') for i in range(3)]
@@ -226,35 +226,27 @@ class BatchUploadTests(unittest.TestCase):
         with self.assertRaises(InterruptedError):
             wait_until_stable_batch(candidates[:1], stable_seconds=5, stop_event=stop)
 
-    def test_batch_progress_tracker_is_thread_safe_and_tracks_concurrency(self):
-        tracker = BatchProgressTracker(batch_size=3, progress_interval=60.0)
+    def test_progress_callback_is_thread_safe_and_records_terminal_phases(self):
+        terminal_phases = {}
+        on_progress = make_progress_callback(terminal_phases)
         barrier = Barrier(2)
 
-        def worker(name):
-            tracker.handle_event({
-                'phase': 'uploading', 'path': f'/data/{name}',
-                'bytes_completed': 25, 'bytes_total': 100,
-            })
+        def worker(name, final_phase):
+            on_progress({'phase': 'uploading', 'path': f'/data/{name}'})
             barrier.wait(timeout=5)
-            tracker.handle_event({
-                'phase': 'uploading', 'path': f'/data/{name}',
-                'bytes_completed': 100, 'bytes_total': 100,
-            })
-            tracker.handle_event({'phase': 'complete', 'path': f'/data/{name}'})
+            on_progress({'phase': 'uploading', 'path': f'/data/{name}'})
+            on_progress({'phase': final_phase, 'path': f'/data/{name}'})
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(worker, 'one.jpg')
-            f2 = pool.submit(worker, 'two.jpg')
+            f1 = pool.submit(worker, 'one.jpg', 'complete')
+            f2 = pool.submit(worker, 'two.jpg', 'skipped')
             f1.result()
             f2.result()
 
-        self.assertEqual(tracker.max_active, 2)
-        self.assertEqual(tracker.active_count, 0)
-        self.assertEqual(tracker.terminal_phase('/data/one.jpg'), 'complete')
-        self.assertEqual(tracker.terminal_phase('/data/two.jpg'), 'complete')
-        snap = tracker.snapshot()
-        self.assertEqual(snap['batch_size'], 3)
-        self.assertEqual(snap['max_active'], 2)
+        self.assertEqual(terminal_phases, {
+            '/data/one.jpg': 'complete',
+            '/data/two.jpg': 'skipped',
+        })
 
     def test_shutdown_during_batch_defers_cleanup_for_confirmed_files(self):
         p1 = self.make_photo('s1.jpg', b'one')
@@ -282,7 +274,8 @@ class BatchUploadTests(unittest.TestCase):
         self.assertEqual(self.store.get(p2)['status'], 'pending')
 
         # After restart, cleanup runs without re-uploading.
-        resumed = FileProcessor(client, self.store, delete_after_upload=True, stable_seconds=0)
+        resumed = FileProcessor(
+            client, self.store, delete_after_upload=True, stable_seconds=0, upload_batch_size=4)
         resumed.process_once()
         self.assertFalse(p1.exists())
         self.assertFalse(p2.exists())

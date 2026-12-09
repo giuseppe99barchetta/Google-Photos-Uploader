@@ -12,7 +12,7 @@ from urllib.parse import parse_qs
 MIN_UPLOAD_THREADS = 1
 MAX_UPLOAD_THREADS = 8
 MIN_UPLOAD_BATCH_SIZE = 1
-MAX_UPLOAD_BATCH_SIZE = 64
+MAX_UPLOAD_BATCH_SIZE = 16
 
 
 def number(env, name, default, integer=False):
@@ -43,8 +43,8 @@ class Config:
     retry_base: float = 5
     retry_max: float = 3600
     shutdown_timeout: float = 120
-    upload_threads: int = 2
-    upload_batch_size: int = 4
+    upload_threads: int = 1
+    upload_batch_size: int = 1
     log_level: str = 'INFO'
 
     @property
@@ -108,8 +108,8 @@ class Config:
             retry_base=number(env, 'RETRY_BASE', 5),
             retry_max=number(env, 'RETRY_MAX', 3600),
             shutdown_timeout=number(env, 'SHUTDOWN_TIMEOUT', 120),
-            upload_threads=number(env, 'UPLOAD_THREADS', 2, integer=True),
-            upload_batch_size=number(env, 'UPLOAD_BATCH_SIZE', 4, integer=True),
+            upload_threads=number(env, 'UPLOAD_THREADS', 1, integer=True),
+            upload_batch_size=number(env, 'UPLOAD_BATCH_SIZE', 1, integer=True),
         )
         if config.stability_timeout < config.stable_seconds:
             raise ValueError('STABILITY_TIMEOUT must be at least STABLE_SECONDS')

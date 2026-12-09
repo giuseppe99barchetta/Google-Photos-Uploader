@@ -19,7 +19,6 @@ from uploader_config import Config
 MEDIA_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.heic', '.mp4', '.mov', '.mkv')
 # macOS ._ files and dot-folders, Synology @eaDir thumbnails and #recycle bins.
 SKIPPED_PREFIXES = ('.', '@', '#')
-ACTIVE_UPLOAD_PHASES = frozenset({'hashing', 'checking', 'uploading', 'finalizing'})
 TERMINAL_UPLOAD_PHASES = frozenset({'complete', 'skipped', 'error'})
 logger = logging.getLogger('gphotos_uploader')
 
@@ -96,24 +95,6 @@ def _confirmed_media_key(result, path):
     return None
 
 
-def wait_until_stable(path, stable_seconds=5, timeout=300, stop_event=None, known=None):
-    stop_event = stop_event or Event()
-    deadline = time.monotonic() + timeout
-    # known=(signature, monotonic time first seen) lets an already-quiet file skip the wait.
-    previous, unchanged_since = known or (None, time.monotonic())
-    while not stop_event.is_set():
-        signature = file_signature(path)
-        now = time.monotonic()
-        if signature != previous:
-            previous, unchanged_since = signature, now
-        if signature[2] > 0 and now - unchanged_since >= stable_seconds:
-            return signature
-        if now >= deadline:
-            raise TimeoutError(f'File is empty or still changing: {path}')
-        stop_event.wait(min(1, max(0.01, stable_seconds / 2), deadline - now))
-    raise InterruptedError('Upload cancelled during shutdown')
-
-
 def wait_until_stable_batch(candidates, stable_seconds=5, stability_timeout=300,
                             stop_event=None, known_map=None):
     stop_event = stop_event or Event()
@@ -170,130 +151,41 @@ def wait_until_stable_batch(candidates, stable_seconds=5, stability_timeout=300,
     raise InterruptedError('Upload cancelled during shutdown')
 
 
-class BatchProgressTracker:
-    """Thread-safe tracker for concurrent GPMC upload progress events."""
+def make_progress_callback(terminal_phases):
+    """Return a thread-safe GPMC callback that logs phase changes and records terminal phases."""
+    lock = Lock()
+    last_phase = {}
 
-    def __init__(self, batch_size, progress_interval=15.0):
-        self.batch_size = batch_size
-        self.progress_interval = progress_interval
-        self._lock = Lock()
-        self._active_paths = set()
-        self._phases = {}
-        self._terminal_phases = {}
-        self._last_bucket = {}
-        self._last_logged_at = {}
-        self._max_active = 0
-
-    @property
-    def active_count(self):
-        with self._lock:
-            return len(self._active_paths)
-
-    @property
-    def max_active(self):
-        with self._lock:
-            return self._max_active
-
-    def terminal_phase(self, posix_path):
-        with self._lock:
-            return self._terminal_phases.get(posix_path)
-
-    def snapshot(self):
-        with self._lock:
-            return {
-                'batch_size': self.batch_size,
-                'active': len(self._active_paths),
-                'max_active': self._max_active,
-                'phases': dict(self._phases),
-                'terminal_phases': dict(self._terminal_phases),
-            }
-
-    def handle_event(self, event):
+    def on_progress(event):
         if not isinstance(event, Mapping):
             return
         phase = str(event.get('phase') or '')
         if not phase:
             return
         path = str(event.get('path') or event.get('filename') or '<unknown>')
-        try:
-            bytes_completed = int(event.get('bytes_completed') or 0)
-        except (TypeError, ValueError):
-            bytes_completed = 0
-        try:
-            bytes_total = int(event.get('bytes_total') or 0)
-        except (TypeError, ValueError):
-            bytes_total = 0
-        percent = min(100, max(0, int(bytes_completed * 100 / bytes_total))) if bytes_total > 0 else 0
-        now = time.monotonic()
+        with lock:
+            previous = last_phase.get(path)
+            last_phase[path] = phase
+            if phase in TERMINAL_UPLOAD_PHASES:
+                terminal_phases[path] = phase
+        if phase == previous:
+            return
+        if phase == 'error':
+            level = logging.WARNING
+        elif phase in ('uploading', 'skipped'):
+            level = logging.INFO
+        else:
+            level = logging.DEBUG
+        logger.log(level, 'Upload progress file=%s phase=%s', path, phase)
 
-        log_level = None
-        with self._lock:
-            previous_phase = self._phases.get(path)
-            self._phases[path] = phase
-            if phase in ACTIVE_UPLOAD_PHASES:
-                self._active_paths.add(path)
-                if len(self._active_paths) > self._max_active:
-                    self._max_active = len(self._active_paths)
-            elif phase in TERMINAL_UPLOAD_PHASES:
-                self._active_paths.discard(path)
-                self._terminal_phases[path] = phase
-            active = len(self._active_paths)
-
-            if phase == 'uploading':
-                bucket = percent // 25
-                last_bucket = self._last_bucket.get(path, -1)
-                last_logged = self._last_logged_at.get(path, 0.0)
-                if (previous_phase != 'uploading' or bucket > last_bucket
-                        or (now - last_logged >= self.progress_interval and bytes_completed > 0)):
-                    self._last_bucket[path] = max(bucket, last_bucket)
-                    self._last_logged_at[path] = now
-                    log_level = logging.INFO
-            elif phase == 'skipped':
-                if previous_phase != 'skipped':
-                    log_level = logging.INFO
-            elif phase == 'error':
-                if previous_phase != 'error':
-                    log_level = logging.WARNING
-            elif phase != previous_phase:
-                log_level = logging.DEBUG
-
-        if log_level is not None:
-            if phase == 'uploading':
-                logger.log(
-                    log_level,
-                    'Upload progress file=%s phase=%s percent=%d%% bytes=%d/%d active=%d/%d',
-                    path, phase, percent, bytes_completed, bytes_total, active, self.batch_size,
-                )
-            else:
-                logger.log(
-                    log_level,
-                    'Upload progress file=%s phase=%s active=%d/%d',
-                    path, phase, active, self.batch_size,
-                )
-
-
-def upload_file(client, path, stable_seconds=5, stability_timeout=300, stop_event=None,
-                on_confirmed=None, known=None):
-    path = Path(path).absolute()
-    signature = wait_until_stable(path, stable_seconds, stability_timeout, stop_event, known)
-    started = time.monotonic()
-    result = client.upload(target=str(path), show_progress=False, delete_from_host=False)
-    media_key = _confirmed_media_key(result, path)
-    if not media_key:
-        raise RuntimeError(f'Upload not confirmed: {path}')
-    if file_signature(path) != signature:
-        raise FileChangedError(f'File changed during upload; original retained: {path}')
-    if on_confirmed:
-        on_confirmed(signature, media_key)
-    logger.info('Upload confirmed file=%s duration=%.2fs', path, time.monotonic() - started)
-    return media_key
+    return on_progress
 
 
 class FileProcessor:
     def __init__(self, client, store, delete_after_upload=False, stop_event=None,
                  max_attempts=5, retry_base=5, retry_max=3600, root=None,
                  stable_seconds=5, stability_timeout=300,
-                 upload_threads=2, upload_batch_size=4):
+                 upload_threads=1, upload_batch_size=1):
         if upload_threads < 1:
             raise ValueError('upload_threads must be at least 1')
         if upload_batch_size < 1:
@@ -323,7 +215,7 @@ class FileProcessor:
             self.check_path(path)
             signature = file_signature(path)
             with self.seen_lock:
-                if self.store.enqueue(path, signature, file_size=signature[2]):
+                if self.store.enqueue(path, signature):
                     seen = self.first_seen.get(str(path))
                     if seen is None or seen[0] != signature:
                         self.first_seen[str(path)] = (signature, time.monotonic())
@@ -344,7 +236,7 @@ class FileProcessor:
             logger.info('Original retained; queued entry superseded file=%s error=%s',
                         job['path'], type(error).__name__)
 
-    def _finalize_confirmed_job(self, job, *, duration=None, result_status='uploaded'):
+    def _finalize_confirmed_job(self, job):
         path = Path(job['path'])
         self.check_path(path)
         if self.delete_after_upload:
@@ -358,8 +250,7 @@ class FileProcessor:
                     raise FileChangedError(f'File changed before cleanup: {path}')
                 path.unlink()
                 logger.info('Original removed file=%s', path)
-        self.store.complete(
-            job['path'], job['signature'], duration=duration, result_status=result_status)
+        self.store.complete(job['path'], job['signature'])
 
     def _process_cleanup_job(self, job):
         path = Path(job['path'])
@@ -379,7 +270,6 @@ class FileProcessor:
 
     def _collect_valid_candidates(self, upload_jobs):
         candidates = []
-        changed_candidates = []
         requeued_count = 0
         failed_count = 0
         for job in upload_jobs:
@@ -398,27 +288,18 @@ class FileProcessor:
                 continue
             if list(current_signature) != json.loads(job['signature']):
                 with self.seen_lock:
-                    self.first_seen.pop(str(path), None)
-                self.store.enqueue(job['path'], current_signature, file_size=current_signature[2])
+                    self.first_seen[str(path)] = (current_signature, time.monotonic())
+                self.store.enqueue(job['path'], current_signature)
                 logger.info('File changed since queued; requeued file=%s', path)
                 requeued_count += 1
-                updated_job = self.store.get(job['path']) or {
-                    **job,
-                    'signature': json.dumps(current_signature),
-                    'file_size': current_signature[2],
-                }
-                changed_candidates.append((updated_job, path, current_signature))
                 continue
             candidates.append((job, path, current_signature))
-        # If other unchanged files are ready, upload them now and leave changed files requeued.
-        # For a solo changed file, wait the full stability window from now rather than reusing stale first_seen.
-        if not candidates and len(upload_jobs) == 1 and changed_candidates:
-            return changed_candidates, 0, failed_count
         return candidates, requeued_count, failed_count
 
     def _execute_upload_batch(self, ready):
         effective_threads = min(self.upload_threads, len(ready))
-        tracker = BatchProgressTracker(batch_size=len(ready))
+        terminal_phases = {}
+        progress_callback = make_progress_callback(terminal_phases)
         logger.info('Starting upload batch size=%d threads=%d', len(ready), effective_threads)
         for job, path, _ in ready:
             logger.info('Processing file=%s attempt=%s operation=upload', path, job['attempts'] + 1)
@@ -431,7 +312,7 @@ class FileProcessor:
                 show_progress=False,
                 threads=effective_threads,
                 delete_from_host=False,
-                progress_callback=tracker.handle_event,
+                progress_callback=progress_callback,
             )
         except Exception as error:
             if isinstance(error, InterruptedError) and self.stop_event.is_set():
@@ -463,20 +344,14 @@ class FileProcessor:
                     **active_job,
                     'signature': json.dumps(stable_sig),
                     'media_key': media_key,
-                    'file_size': stable_sig[2],
                 }
-                terminal = tracker.terminal_phase(path.as_posix())
-                result_status = 'skipped' if terminal == 'skipped' else 'uploaded'
-                logger.info(
-                    'Upload confirmed file=%s status=%s duration=%.2fs',
-                    path, 'duplicate' if result_status == 'skipped' else 'uploaded', batch_duration,
-                )
+                status = 'duplicate' if terminal_phases.get(path.as_posix()) == 'skipped' else 'uploaded'
+                logger.info('Upload confirmed file=%s status=%s', path, status)
                 confirmed_count += 1
                 if self.stop_event.is_set():
                     deferred_count += 1
                     continue  # Keep confirmation durable; resume cleanup/completion after restart.
-                self._finalize_confirmed_job(
-                    active_job, duration=batch_duration, result_status=result_status)
+                self._finalize_confirmed_job(active_job)
             except Exception as error:
                 if isinstance(error, InterruptedError) and self.stop_event.is_set():
                     deferred_count += 1
@@ -485,8 +360,8 @@ class FileProcessor:
                 self._record_failure(active_job, error)
 
         logger.info(
-            'Batch completed size=%d confirmed=%d failed=%d deferred=%d max_active=%d duration=%.2fs',
-            len(ready), confirmed_count, failed_count, deferred_count, tracker.max_active, batch_duration,
+            'Batch completed size=%d confirmed=%d failed=%d deferred=%d duration=%.2fs',
+            len(ready), confirmed_count, failed_count, deferred_count, batch_duration,
         )
 
     def process_once(self):
@@ -539,8 +414,8 @@ class FileProcessor:
                 self._record_failure(job, error)
             for job, path, new_signature in changed_deferred:
                 with self.seen_lock:
-                    self.first_seen.pop(str(path), None)
-                self.store.enqueue(job['path'], new_signature, file_size=new_signature[2])
+                    self.first_seen[str(path)] = (new_signature, time.monotonic())
+                self.store.enqueue(job['path'], new_signature)
                 logger.info('File changed while waiting for stability; requeued file=%s', path)
 
             if not ready or self.stop_event.is_set():
