@@ -11,7 +11,13 @@ are controlled by Google and may change; verify the results in your own account.
 ## File handling
 
 - **Originals are kept by default**, including after failed or unconfirmed uploads.
-- JPG, JPEG, PNG, HEIC, MP4, MOV and MKV are supported, including uppercase extensions.
+- These file extensions are uploaded, case-insensitively:
+  - images: JPG, JPEG, PNG, HEIC, AVIF, WEBP, GIF, TIF, TIFF, BMP, ICO and DNG;
+  - videos: MP4, MOV, AVI, MKV, M4V, 3GP, 3G2, ASF, DIVX, M2T, M2TS, MMV, MOD, MPG,
+    MTS, TOD and WMV.
+
+  DNG files are attempted, but Google may reject individual ones. A rejected file
+  follows the normal retry and cooldown rules.
 - Existing files are scanned at startup and every `SCAN_INTERVAL`. New files,
   modifications and renames are also detected by polling every `POLL_INTERVAL`.
   Symbolic links are excluded.

@@ -1,5 +1,6 @@
 import json
 import logging
+import mimetypes
 import os
 import signal
 import stat
@@ -16,7 +17,28 @@ from watchdog.observers.polling import PollingObserver as Observer
 from upload_state import StateStore
 from uploader_config import Config
 
-MEDIA_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.heic', '.mp4', '.mov', '.mkv')
+# Formats Google Photos accepts. GPMC uploads only files whose guessed MIME type is image/* or video/*,
+# so the types are registered here instead of relying on the platform's MIME database.
+MEDIA_TYPES = {
+    '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.heic': 'image/heic',
+    '.avif': 'image/avif', '.webp': 'image/webp', '.gif': 'image/gif', '.tif': 'image/tiff',
+    '.tiff': 'image/tiff', '.bmp': 'image/bmp', '.ico': 'image/vnd.microsoft.icon',
+    '.dng': 'image/x-adobe-dng',
+    '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.avi': 'video/x-msvideo',
+    '.mkv': 'video/x-matroska', '.m4v': 'video/x-m4v', '.3gp': 'video/3gpp', '.3g2': 'video/3gpp2',
+    '.asf': 'video/x-ms-asf', '.divx': 'video/divx', '.m2t': 'video/mp2t', '.m2ts': 'video/mp2t',
+    '.mmv': 'video/x-mmv', '.mod': 'video/mpeg', '.mpg': 'video/mpeg', '.mts': 'video/mp2t',
+    '.tod': 'video/mpeg', '.wmv': 'video/x-ms-wmv',
+}
+MEDIA_EXTENSIONS = tuple(MEDIA_TYPES)
+
+
+def register_media_types():
+    for extension, mime_type in MEDIA_TYPES.items():
+        mimetypes.add_type(mime_type, extension)
+
+
+register_media_types()
 # macOS ._ files and dot-folders, Synology @eaDir thumbnails and #recycle bins.
 SKIPPED_PREFIXES = ('.', '@', '#')
 TERMINAL_UPLOAD_PHASES = frozenset({'complete', 'skipped', 'error'})
