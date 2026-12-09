@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from functools import partial
@@ -7,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from watchdog.events import FileCreatedEvent, FileMovedEvent
 
+import script_gphoto
 from script_gphoto import (
     FileChangedError,
     FileProcessor,
@@ -20,6 +23,11 @@ from script_gphoto import (
 from upload_state import StateStore
 
 upload_file = partial(real_upload_file, stable_seconds=0)
+# Written out independently of MEDIA_TYPES, so dropping a format from production fails the tests.
+IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.heic', '.avif', '.webp', '.gif', '.tif', '.tiff', '.bmp',
+                    '.ico', '.dng'}
+VIDEO_EXTENSIONS = {'.mp4', '.mov', '.avi', '.mkv', '.m4v', '.3gp', '.3g2', '.asf', '.divx', '.m2t',
+                    '.m2ts', '.mmv', '.mod', '.mpg', '.mts', '.tod', '.wmv'}
 
 
 class UploadSafetyTests(unittest.TestCase):
@@ -103,10 +111,11 @@ class UploadSafetyTests(unittest.TestCase):
         nested.mkdir()
         video = nested / 'VIDEO.MP4'
         video.write_bytes(b'video')
-        mkv = nested / 'clip.MKV'
-        mkv.write_bytes(b'video')
+        others = {nested / f'clip{index}{extension.upper()}' for index, extension in enumerate(IMAGE_EXTENSIONS | VIDEO_EXTENSIONS)}
+        for path in others:
+            path.write_bytes(b'media')
         (nested / 'copy.tmp').write_bytes(b'in progress')
-        self.assertEqual(set(discover_files(self.path.parent)), {self.path, video, mkv})
+        self.assertEqual(set(discover_files(self.path.parent)), {self.path, video, *others})
 
     def test_hidden_and_system_files_are_skipped(self):
         root = self.path.parent
@@ -205,6 +214,45 @@ class UploadSafetyTests(unittest.TestCase):
         processor.submit(self.path)
         processor.process_once()
         self.assertEqual(client.upload.call_count, 2)
+
+
+
+# Runs in a fresh interpreter: a clean built-in MIME table (no registry, no /etc/mime.types) proves the
+# startup registration alone makes GPMC accept every format, and GPMC's SIGINT change stays contained.
+GPMC_FILTER_CHECK = """
+import mimetypes, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+mimetypes.inited = True
+db = mimetypes.MimeTypes()
+db.add_type('audio/3gpp', '.3gp')
+db.types_map[True].pop('.mkv', None)
+mimetypes._db = db
+assert mimetypes.guess_type('x.3gp')[0] == 'audio/3gpp' and mimetypes.guess_type('x.mkv')[0] is None
+import script_gphoto
+from gpmc.client import Client
+images, videos = set(sys.argv[3].split()), set(sys.argv[4].split())
+assert set(script_gphoto.MEDIA_TYPES) == images | videos, set(script_gphoto.MEDIA_TYPES) ^ (images | videos)
+client = SimpleNamespace(valid_mimetypes=['image/', 'video/'])
+for extension in images | videos:
+    for suffix in (extension, extension.upper()):
+        path = Path(sys.argv[2]) / f'file{suffix}'
+        path.write_bytes(b'media')
+        assert Client._search_for_media_files(client, path, recursive=False) == [path], suffix
+        expected = 'video/' if extension in videos else 'image/'
+        assert mimetypes.guess_type(path)[0].startswith(expected), suffix
+"""
+
+
+class MediaTypeTests(unittest.TestCase):
+    def test_gpmc_accepts_every_supported_format_without_system_mime_types(self):
+        app_dir = Path(script_gphoto.__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as temp:
+            result = subprocess.run([sys.executable, '-I', '-c', GPMC_FILTER_CHECK, str(app_dir), temp,
+                                     ' '.join(IMAGE_EXTENSIONS), ' '.join(VIDEO_EXTENSIONS)],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == '__main__':
