@@ -28,9 +28,13 @@ are controlled by Google and may change; verify the results in your own account.
   still processed. Only an unreadable watched folder marks the service unhealthy.
 - Nonempty files must remain unchanged for `STABLE_SECONDS` before uploading,
   counted from when the service first saw them, so an existing backlog is not
-  delayed file by file.
-- An upload is confirmed only when GPMC returns a media key for that exact path.
-  The file's identity, size and modification time are checked again after upload.
+  delayed file by file. Ready files are submitted in batches of up to
+  `UPLOAD_BATCH_SIZE` using `UPLOAD_THREADS` concurrent GPMC upload threads
+  from a single SQLite queue worker, without stalling behind still-growing files.
+- An upload is confirmed only when GPMC returns a media key for that exact path
+  (never from progress callbacks alone). Each file in a batch is verified and
+  recorded independently, and its identity, size and modification time are
+  checked again after upload.
 - SQLite records pending work and confirmed uploads. Unchanged completed files
   are skipped after restart. GPMC also checks remote duplicates by content hash.
 - Errors use exponential backoff. After `MAX_ATTEMPTS`, the file stays on disk;
@@ -108,12 +112,19 @@ runs read the same environment variables. Invalid values fail before workers sta
 | `RETRY_BASE` | `5` | Initial retry delay |
 | `RETRY_MAX` | `3600` | Maximum retry delay and cooldown duration |
 | `SHUTDOWN_TIMEOUT` | `120` | Grace period for in-flight work before forced process exit |
+| `UPLOAD_THREADS` | `1` | Concurrent GPMC upload threads per batch (integer, `1`–`8`). Values above 1 are opt-in |
+| `UPLOAD_BATCH_SIZE` | `1` | Maximum pending files collected per upload batch (integer, `1`–`16`). Values above 1 are opt-in |
 | `LOG_LEVEL` | `INFO` | DEBUG, INFO, WARNING, ERROR or CRITICAL |
 
-All durations are in seconds and must be positive. `MAX_ATTEMPTS` and
-`REQUEST_TIMEOUT` must be integers. `STABILITY_TIMEOUT` must be at least
-`STABLE_SECONDS`; `RETRY_MAX` must be at least `RETRY_BASE`. If you increase
-`SHUTDOWN_TIMEOUT`, also increase Compose's `stop_grace_period` (default: 150s).
+All durations are in seconds and must be positive. `MAX_ATTEMPTS`,
+`REQUEST_TIMEOUT`, `UPLOAD_THREADS` and `UPLOAD_BATCH_SIZE` must be integers.
+`STABILITY_TIMEOUT` must be at least `STABLE_SECONDS`; `RETRY_MAX` must be at
+least `RETRY_BASE`. If you increase `SHUTDOWN_TIMEOUT`, also increase Compose's
+`stop_grace_period` (default: 150s). Media keys are persisted only after an
+entire upload batch returns: if `SHUTDOWN_TIMEOUT` forces an exit mid-batch,
+confirmations for files that already finished in that batch are lost and they
+will be processed again after restart (GPMC deduplicates by hash so no data is
+lost, though larger batches can repeat more work).
 
 `WATCHED_FOLDER` and `STATE_DIR` default to `/data` and `/state` in the container.
 They must be separate, non-overlapping directories. Compose fixes them to match
@@ -170,8 +181,10 @@ Health also does not prove Google authentication or a previous upload succeeded;
 check upload confirmation and retry messages in the logs.
 
 SIGINT and SIGTERM request an orderly stop. Work and confirmations remain in
-SQLite. An in-flight GPMC operation may finish within `SHUTDOWN_TIMEOUT`; after
-that the process exits and the next startup resumes pending work.
+SQLite. An in-flight GPMC batch may finish within `SHUTDOWN_TIMEOUT`; after
+that the process exits and the next startup resumes pending work (any
+already-finished files from an interrupted multi-file batch are re-checked via
+GPMC's hash deduplication).
 
 ## How to get your authentication data
 

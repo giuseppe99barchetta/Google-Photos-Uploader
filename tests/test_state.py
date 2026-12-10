@@ -195,3 +195,21 @@ class DurableQueueTests(unittest.TestCase):
         self.processor.process_once()
         self.assertTrue(self.path.exists())
         self.client.upload.assert_not_called()
+
+    def test_next_jobs_respects_limit_order_and_mark_uploaded_requires_pending(self):
+        with self.assertRaises(ValueError):
+            self.store.next_jobs(0)
+        paths = [Path(self.temp.name) / f'p{i}.jpg' for i in range(4)]
+        for idx, file_path in enumerate(paths):
+            file_path.write_bytes(f'photo-{idx}'.encode())
+            self.store.enqueue(file_path, [1, idx + 10, 10, 100 + idx])
+        batch = self.store.next_jobs(2)
+        self.assertEqual([row['path'] for row in batch], [str(paths[0]), str(paths[1])])
+
+        # mark_uploaded must refuse to overwrite a job that is no longer pending.
+        job0 = batch[0]
+        self.store.complete(job0['path'], job0['signature'])
+        completed = self.store.get(job0['path'])
+        self.assertEqual(completed['status'], 'done')
+        self.assertFalse(self.store.mark_uploaded(job0, [1, 10, 10, 100], 'stale-key'))
+        self.assertIsNone(self.store.get(job0['path'])['media_key'])

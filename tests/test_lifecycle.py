@@ -48,7 +48,8 @@ class LifecycleTests(unittest.TestCase):
 
         def upload(target, **kwargs):
             stop.set()
-            return {Path(target).as_posix(): 'key'}
+            paths = list(target.keys()) if isinstance(target, dict) else [target]
+            return {Path(p).as_posix(): 'key' for p in paths}
 
         client.upload.side_effect = upload
         config = Config.from_env({**self.env, 'DELETE_AFTER_UPLOAD': 'true'})
@@ -85,7 +86,8 @@ class LifecycleTests(unittest.TestCase):
         def slow_upload(target, **kwargs):
             stop.set()
             release.wait(5)
-            return {Path(target).as_posix(): 'key'}
+            paths = list(target.keys()) if isinstance(target, dict) else [target]
+            return {Path(p).as_posix(): 'key' for p in paths}
 
         def track_thread(*args, **kwargs):
             thread = Thread(*args, **kwargs)
@@ -108,6 +110,58 @@ class LifecycleTests(unittest.TestCase):
             for thread in threads:
                 thread.join(timeout=5)
             store.close()
+
+    def test_run_service_wires_batch_and_thread_config_in_headless_mode(self):
+        files = []
+        for idx in range(3):
+            photo = self.photos / f'batch_{idx}.jpg'
+            photo.write_bytes(f'photo-{idx}'.encode())
+            files.append(photo)
+        config = Config.from_env({
+            **self.env,
+            'UPLOAD_THREADS': '3',
+            'UPLOAD_BATCH_SIZE': '2',
+            'STABLE_SECONDS': '0.01',
+        })
+        # Pre-seed the durable queue so batch 1 deterministically collects 2 files and batch 2 collects 1.
+        seed_store = StateStore(self.state / 'uploads.db', scope=config.state_scope)
+        for photo in files:
+            seed_store.enqueue(photo, script_gphoto.file_signature(photo))
+        seed_store.close()
+
+        stop = Event()
+        observed_calls = []
+
+        def upload(target, **kwargs):
+            paths = list(target.keys()) if isinstance(target, dict) else [Path(target)]
+            observed_calls.append((len(paths), kwargs.get('threads'), kwargs.get('delete_from_host')))
+            return {Path(p).as_posix(): f'key-{Path(p).name}' for p in paths}
+
+        def stop_when_done():
+            deadline = time.monotonic() + 10
+            check_store = StateStore(self.state / 'uploads.db')
+            try:
+                while time.monotonic() < deadline and not stop.is_set():
+                    if all((row := check_store.get(p)) and row['status'] == 'done' for p in files):
+                        stop.set()
+                        return
+                    Event().wait(0.02)
+                stop.set()
+            finally:
+                check_store.close()
+
+        client = Mock(upload=Mock(side_effect=upload))
+        waiter = Thread(target=stop_when_done, daemon=True)
+        waiter.start()
+        try:
+            run_service(config, Mock(return_value=client), stop)
+        finally:
+            waiter.join(timeout=5)
+        self.assertEqual(observed_calls, [(2, 2, False), (1, 1, False)])
+        store = StateStore(self.state / 'uploads.db')
+        self.addCleanup(store.close)
+        for photo in files:
+            self.assertEqual(store.get(photo)['status'], 'done')
 
     def test_signals_request_an_orderly_stop(self):
         stop = Event()

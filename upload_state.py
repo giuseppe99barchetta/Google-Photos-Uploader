@@ -12,6 +12,7 @@ class StateStore:
         self.connection = sqlite3.connect(str(path), check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute('PRAGMA journal_mode=WAL')
+        self.connection.execute('PRAGMA busy_timeout=5000')
         self.connection.execute('''CREATE TABLE IF NOT EXISTS jobs (
             path TEXT PRIMARY KEY, signature TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending', media_key TEXT,
@@ -56,19 +57,25 @@ class StateStore:
                 (str(path), signature))
             return True
 
-    def next_job(self):
+    def next_jobs(self, limit=1):
+        if limit < 1:
+            raise ValueError('limit must be at least 1')
         with self.lock:
-            row = self.connection.execute('''SELECT * FROM jobs
-                WHERE status='pending' AND next_attempt<=? ORDER BY next_attempt, rowid LIMIT 1''',
-                (time.time(),)).fetchone()
-            return dict(row) if row else None
+            rows = self.connection.execute('''SELECT * FROM jobs
+                WHERE status='pending' AND next_attempt<=? ORDER BY next_attempt, rowid LIMIT ?''',
+                (time.time(), limit)).fetchall()
+            return [dict(row) for row in rows]
+
+    def next_job(self):
+        jobs = self.next_jobs(1)
+        return jobs[0] if jobs else None
 
     def mark_uploaded(self, job, signature, media_key):
         signature = json.dumps(signature)
         with self.lock, self.connection:
             cursor = self.connection.execute('''UPDATE jobs SET signature=?, media_key=?,
                 attempts=0, next_attempt=0, last_error=NULL
-                WHERE path=? AND signature IN (?, ?)''',
+                WHERE path=? AND status='pending' AND signature IN (?, ?)''',
                 (signature, media_key, job['path'], job['signature'], signature))
             return cursor.rowcount > 0
 
