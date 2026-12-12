@@ -28,12 +28,108 @@ def number(env, name, default, integer=False):
         raise ValueError(f'{name} must be a positive {"integer" if integer else "number"}') from None
 
 
+def parse_bool(env, name, default=False):
+    raw = env.get(name, 'true' if default else 'false')
+    if not isinstance(raw, str):
+        raise ValueError(f'{name} must be true or false')
+    cleaned = raw.lower().strip()
+    if cleaned not in ('true', 'false'):
+        raise ValueError(f'{name} must be true or false')
+    return cleaned == 'true'
+
+
+def parse_watched_roots(env):
+    raw_multi = env.get('WATCHED_FOLDERS', '')
+    if not isinstance(raw_multi, str):
+        raise ValueError('WATCHED_FOLDERS must be a string')
+    if raw_multi.strip():
+        entries = [item.strip() for item in raw_multi.split(',')]
+        if any(not item for item in entries):
+            raise ValueError('WATCHED_FOLDERS must not contain empty entries')
+        source = 'WATCHED_FOLDERS'
+    else:
+        raw_single = env.get('WATCHED_FOLDER', '/data')
+        if not isinstance(raw_single, str) or not raw_single.strip():
+            raise ValueError('WATCHED_FOLDER cannot be empty')
+        entries = [raw_single.strip()]
+        source = 'WATCHED_FOLDER'
+
+    roots = []
+    for entry in entries:
+        if '\x00' in entry:
+            raise ValueError(f'{source} cannot contain null bytes')
+        candidate = Path(entry)
+        if source == 'WATCHED_FOLDERS':
+            if '..' in candidate.parts:
+                raise ValueError('WATCHED_FOLDERS cannot contain parent traversal segments (..)')
+            if candidate.is_symlink():
+                raise ValueError('WATCHED_FOLDERS cannot contain symbolic links')
+        resolved = candidate.resolve()
+        if any(resolved == prev or resolved.is_relative_to(prev) or prev.is_relative_to(resolved)
+               for prev in roots):
+            raise ValueError('WATCHED_FOLDERS must not contain duplicate or overlapping directories')
+        roots.append(resolved)
+    return tuple(roots)
+
+
+def parse_exclude_dirs(env):
+    raw = env.get('EXCLUDE_DIRS', '')
+    if not isinstance(raw, str):
+        raise ValueError('EXCLUDE_DIRS must be a string')
+    if not raw.strip():
+        return ()
+    result = []
+    seen = set()
+    for part in raw.split(','):
+        item = part.strip()
+        if not item:
+            raise ValueError('EXCLUDE_DIRS must not contain empty entries')
+        if '\x00' in item:
+            raise ValueError('EXCLUDE_DIRS cannot contain null bytes')
+        normalized = item.replace('\\', '/').strip('/')
+        if not normalized:
+            raise ValueError('EXCLUDE_DIRS contains an invalid path')
+        segments = normalized.split('/')
+        if any(seg in ('', '.', '..') for seg in segments):
+            raise ValueError('EXCLUDE_DIRS cannot contain empty, . or .. segments')
+        lowered = '/'.join(segments).lower()
+        if lowered not in seen:
+            seen.add(lowered)
+            result.append(lowered)
+    return tuple(result)
+
+
+def parse_exclude_patterns(env):
+    raw = env.get('EXCLUDE_PATTERNS', '')
+    if not isinstance(raw, str):
+        raise ValueError('EXCLUDE_PATTERNS must be a string')
+    if not raw.strip():
+        return ()
+    result = []
+    seen = set()
+    for part in raw.split(','):
+        item = part.strip()
+        if not item:
+            raise ValueError('EXCLUDE_PATTERNS must not contain empty entries')
+        if '\x00' in item or '/' in item or '\\' in item:
+            raise ValueError('EXCLUDE_PATTERNS must match filenames without path separators')
+        lowered = item.lower()
+        if lowered not in seen:
+            seen.add(lowered)
+            result.append(lowered)
+    return tuple(result)
+
+
 @dataclass(frozen=True)
 class Config:
     root: Path
     state_dir: Path
     auth_data: str = field(repr=False)
+    roots: tuple[Path, ...] = ()
     delete_after_upload: bool = False
+    recursive: bool = True
+    exclude_dirs: tuple[str, ...] = ()
+    exclude_patterns: tuple[str, ...] = ()
     stable_seconds: float = 5
     stability_timeout: float = 300
     scan_interval: float = 60
@@ -47,12 +143,19 @@ class Config:
     upload_batch_size: int = 1
     log_level: str = 'INFO'
 
+    def __post_init__(self):
+        if not self.roots:
+            object.__setattr__(self, 'roots', (self.root,))
+
     @property
     def state_scope(self):
-        # Refreshing a token preserves state; switching account/root/deletion mode
-        # requires new remote confirmation before considering any source complete.
+        # Refreshing a token preserves state; switching account, watched folders or
+        # deletion mode requires new remote confirmation before considering any source complete.
         scope = {'account': parse_qs(self.auth_data)['Email'][0].casefold(),
                  'root': str(self.root), 'delete': self.delete_after_upload, 'version': 1}
+        if len(self.roots) > 1:
+            scope['roots'] = [str(root) for root in sorted(self.roots)]
+            del scope['root']
         return hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
 
     @classmethod
@@ -73,32 +176,33 @@ class Config:
                     'sdk_version', 'service', 'Token'}
         if not required.issubset(fields):
             raise ValueError('Provide complete AUTH_DATA or AUTH_DATA_FILE from the captured authentication request')
-        raw_delete = env.get('DELETE_AFTER_UPLOAD', 'false').lower().strip()
-        if raw_delete not in ('true', 'false'):
-            raise ValueError('DELETE_AFTER_UPLOAD must be true or false')
-        root_value = env.get('WATCHED_FOLDER', '/data').strip()
-        if not root_value:
-            raise ValueError('WATCHED_FOLDER cannot be empty')
-        root = Path(root_value).resolve()
+        delete_after_upload = parse_bool(env, 'DELETE_AFTER_UPLOAD', default=False)
+        recursive = parse_bool(env, 'WATCH_RECURSIVE', default=True)
+        roots = parse_watched_roots(env)
+        exclude_dirs = parse_exclude_dirs(env)
+        exclude_patterns = parse_exclude_patterns(env)
         state_value = env.get('STATE_DIR', '/state').strip()
         if not state_value:
             raise ValueError('STATE_DIR cannot be empty')
         state_dir = Path(state_value).resolve()
-        if state_dir.is_relative_to(root) or root.is_relative_to(state_dir):
-            raise ValueError('STATE_DIR and WATCHED_FOLDER must be separate directories')
-        if root.exists():
-            if not root.is_dir():
-                raise ValueError('WATCHED_FOLDER must be a directory')
-            if not os.access(root, os.R_OK | os.X_OK):
-                raise ValueError('WATCHED_FOLDER must be readable and searchable')
-            if raw_delete == 'true' and not os.access(root, os.W_OK):
-                raise ValueError('WATCHED_FOLDER must be writable when deletion is enabled')
+        for root in roots:
+            if state_dir.is_relative_to(root) or root.is_relative_to(state_dir):
+                raise ValueError('STATE_DIR and watched folders must be separate directories')
+            if root.exists():
+                if not root.is_dir():
+                    raise ValueError(f'Watched folder must be a directory: {root}')
+                if not os.access(root, os.R_OK | os.X_OK):
+                    raise ValueError(f'Watched folder must be readable and searchable: {root}')
+                if delete_after_upload and not os.access(root, os.W_OK):
+                    raise ValueError(f'Watched folder must be writable when deletion is enabled: {root}')
         log_level = env.get('LOG_LEVEL', 'INFO').upper()
         if log_level not in ('DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'):
             raise ValueError('LOG_LEVEL must be DEBUG, INFO, WARNING, ERROR or CRITICAL')
         config = cls(
-            root=root, state_dir=state_dir, auth_data=auth,
-            delete_after_upload=raw_delete == 'true', log_level=log_level,
+            root=roots[0], roots=roots, state_dir=state_dir, auth_data=auth,
+            delete_after_upload=delete_after_upload, recursive=recursive,
+            exclude_dirs=exclude_dirs, exclude_patterns=exclude_patterns,
+            log_level=log_level,
             stable_seconds=number(env, 'STABLE_SECONDS', 5),
             stability_timeout=number(env, 'STABILITY_TIMEOUT', 300),
             scan_interval=number(env, 'SCAN_INTERVAL', 60),

@@ -84,6 +84,12 @@ class StateStore:
             self.connection.execute("UPDATE jobs SET status='done', last_error=NULL WHERE path=? AND signature=?",
                                     (str(path), signature))
 
+    def remove(self, path, signature):
+        with self.lock, self.connection:
+            self.connection.execute(
+                'DELETE FROM jobs WHERE path=? AND signature=? AND media_key IS NULL',
+                (str(path), signature))
+
     def fail(self, job, error, max_attempts, retry_base, retry_max):
         attempts = job['attempts'] + 1
         delay = min(retry_max, retry_base * 2 ** min(attempts - 1, 20))

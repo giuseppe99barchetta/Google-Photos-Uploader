@@ -11,6 +11,10 @@ services:
         max-file: "3"
     environment:
       WATCHED_FOLDER: /data
+      WATCHED_FOLDERS: ${WATCHED_FOLDERS:-}
+      WATCH_RECURSIVE: ${WATCH_RECURSIVE:-true}
+      EXCLUDE_DIRS: ${EXCLUDE_DIRS:-}
+      EXCLUDE_PATTERNS: ${EXCLUDE_PATTERNS:-}
       STATE_DIR: /state
       HOME: /state
       AUTH_DATA: ${AUTH_DATA:-}

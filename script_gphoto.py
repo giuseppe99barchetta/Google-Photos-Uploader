@@ -1,3 +1,4 @@
+import fnmatch
 import json
 import logging
 import mimetypes
@@ -94,17 +95,43 @@ def file_signature(path):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-def is_media(path, root):
+def _is_dir_excluded(rel_parts, exclude_dirs):
+    if not exclude_dirs or not rel_parts:
+        return False
+    lower_parts = tuple(part.lower() for part in rel_parts)
+    rel_posix = '/'.join(lower_parts)
+    for excluded in exclude_dirs:
+        target = excluded.replace('\\', '/').strip('/').lower()
+        if not target:
+            continue
+        if '/' in target:
+            if rel_posix == target or rel_posix.startswith(f'{target}/'):
+                return True
+        elif target in lower_parts:
+            return True
+    return False
+
+
+def is_media(path, root, *, recursive=True, exclude_dirs=(), exclude_patterns=()):
     """root: the watched folder as written in the paths being checked (not necessarily resolved)."""
     root = Path(root)
     if path.suffix.lower() not in MEDIA_EXTENSIONS or path.is_symlink():
         return False
-    # Check the resolved path too, so a symlink inside a hidden folder cannot bypass the rule.
+    if exclude_patterns:
+        name_lower = path.name.lower()
+        if any(fnmatch.fnmatch(name_lower, pattern.lower()) for pattern in exclude_patterns):
+            return False
+    # Check the resolved path too, so a symlink inside a hidden or excluded folder cannot bypass the rule.
     # Each form is compared with the same form of root (Windows short names differ from resolved ones).
     for candidate, base in ((path, root), (path.resolve(), root.resolve())):
-        if candidate.is_relative_to(base) and any(
-                part.startswith(SKIPPED_PREFIXES) for part in candidate.relative_to(base).parts):
-            return False
+        if candidate.is_relative_to(base):
+            rel = candidate.relative_to(base)
+            if any(part.startswith(SKIPPED_PREFIXES) for part in rel.parts):
+                return False
+            if not recursive and len(rel.parts) > 1:
+                return False
+            if _is_dir_excluded(rel.parts[:-1], exclude_dirs):
+                return False
     return True
 
 
@@ -205,7 +232,8 @@ def make_progress_callback(terminal_phases):
 
 class FileProcessor:
     def __init__(self, client, store, delete_after_upload=False, stop_event=None,
-                 max_attempts=5, retry_base=5, retry_max=3600, root=None,
+                 max_attempts=5, retry_base=5, retry_max=3600, root=None, roots=None,
+                 recursive=True, exclude_dirs=(), exclude_patterns=(),
                  stable_seconds=5, stability_timeout=300,
                  upload_threads=1, upload_batch_size=1):
         if upload_threads < 1:
@@ -219,17 +247,53 @@ class FileProcessor:
         self.max_attempts = max_attempts
         self.retry_base = retry_base
         self.retry_max = retry_max
+        self.recursive = recursive
+        self.exclude_dirs = tuple(exclude_dirs)
+        self.exclude_patterns = tuple(exclude_patterns)
         self.stable_seconds = stable_seconds
         self.stability_timeout = stability_timeout
         self.upload_threads = upload_threads
         self.upload_batch_size = upload_batch_size
-        self.root = Path(root).resolve() if root is not None else None
+        if roots is not None:
+            self._roots = tuple(Path(item).resolve() for item in roots)
+        elif root is not None:
+            self._roots = (Path(root).resolve(),)
+        else:
+            self._roots = ()
         self.first_seen = {}  # path -> (signature, monotonic time), pending files only
         self.seen_lock = Lock()
 
+    @property
+    def roots(self):
+        return self._roots
+
+    @property
+    def root(self):
+        return self._roots[0] if self._roots else None
+
+    @root.setter
+    def root(self, value):
+        self._roots = (Path(value).resolve(),) if value is not None else ()
+
+    def _matching_root(self, path):
+        if not self._roots:
+            return None
+        resolved = path.resolve()
+        for root in self._roots:
+            if resolved.is_relative_to(root):
+                return root
+        raise ValueError('File is outside watched folders')
+
     def check_path(self, path):
-        if self.root is not None and not path.resolve().is_relative_to(self.root):
-            raise ValueError('File is outside WATCHED_FOLDER')
+        self._matching_root(path)
+
+    def _is_excluded(self, path, matched_root):
+        return matched_root is not None and not is_media(
+            path, matched_root,
+            recursive=self.recursive,
+            exclude_dirs=self.exclude_dirs,
+            exclude_patterns=self.exclude_patterns,
+        )
 
     def submit(self, path):
         path = Path(path).absolute()
@@ -277,9 +341,9 @@ class FileProcessor:
     def _process_cleanup_job(self, job):
         path = Path(job['path'])
         try:
-            self.check_path(path)
-            if self.root is not None and not is_media(path, self.root):
-                # Queued by an older version before hidden/system files were excluded.
+            matched_root = self._matching_root(path)
+            if self._is_excluded(path, matched_root):
+                # Queued by an older version or before exclusion rules changed.
                 logger.info('Excluded file skipped file=%s', path)
                 self.store.complete(job['path'], job['signature'])
                 return
@@ -297,11 +361,16 @@ class FileProcessor:
         for job in upload_jobs:
             path = Path(job['path']).absolute()
             try:
-                self.check_path(path)
-                if self.root is not None and not is_media(path, self.root):
+                matched_root = self._matching_root(path)
+                if matched_root is not None and not is_media(path, matched_root):
                     # Queued by an older version before hidden/system files were excluded.
                     logger.info('Excluded file skipped file=%s', path)
                     self.store.complete(job['path'], job['signature'])
+                    continue
+                if self._is_excluded(path, matched_root):
+                    # Remove un-uploaded row so relaxing filters later allows re-enqueueing.
+                    logger.info('Filtered file skipped file=%s', path)
+                    self.store.remove(job['path'], job['signature'])
                     continue
                 current_signature = file_signature(path)
             except Exception as error:
@@ -461,21 +530,37 @@ class FileProcessor:
             logger.error('Worker stopped error=%s; pending work remains in SQLite', type(error).__name__)
 
 
-def discover_files(root):
+def discover_files(root, *, recursive=True, exclude_dirs=(), exclude_patterns=()):
+    root_path = Path(root)
+
     def scan_error(error):
         # A missing or unreadable root must still fail the scan; one bad subfolder must not.
-        if error.filename is None or os.path.abspath(error.filename) == os.path.abspath(root):
+        if error.filename is None or os.path.abspath(error.filename) == os.path.abspath(root_path):
             raise error
         logger.warning('Unreadable folder skipped folder=%s error=%s', error.filename, type(error).__name__)
 
-    for directory, directories, filenames in os.walk(root, onerror=scan_error):
+    for directory, directories, filenames in os.walk(root_path, onerror=scan_error):
+        current_dir = Path(directory)
         try:
-            directories[:] = [name for name in directories if not name.startswith(SKIPPED_PREFIXES)
-                              and not (Path(directory) / name).is_symlink()]
-            media = [path for name in filenames if is_media(path := Path(directory) / name, root)]
+            if not recursive:
+                directories[:] = []
+            else:
+                rel_dir = current_dir.relative_to(root_path).parts
+                directories[:] = [
+                    name for name in directories
+                    if not name.startswith(SKIPPED_PREFIXES)
+                    and not (current_dir / name).is_symlink()
+                    and not _is_dir_excluded((*rel_dir, name), exclude_dirs)
+                ]
+            media = [
+                path for name in filenames
+                if is_media(path := current_dir / name, root_path,
+                            recursive=recursive, exclude_dirs=exclude_dirs,
+                            exclude_patterns=exclude_patterns)
+            ]
         except OSError as error:
             # Listable but not searchable: entries exist but their metadata cannot be read.
-            if os.path.abspath(directory) == os.path.abspath(root):
+            if os.path.abspath(directory) == os.path.abspath(root_path):
                 raise
             logger.warning('Unreadable folder skipped folder=%s error=%s', directory, type(error).__name__)
             directories[:] = []
@@ -484,15 +569,20 @@ def discover_files(root):
 
 
 class PhotoHandler(FileSystemEventHandler):
-    def __init__(self, submit, watched_folder):
+    def __init__(self, submit, watched_folder, *, recursive=True, exclude_dirs=(), exclude_patterns=()):
         self.submit = submit
         self.watched_folder = Path(watched_folder).absolute()  # same form as event paths
         self.root = self.watched_folder.resolve()
+        self.recursive = recursive
+        self.exclude_dirs = tuple(exclude_dirs)
+        self.exclude_patterns = tuple(exclude_patterns)
 
     def submit_path(self, path):
         try:
             path = Path(path).absolute()
-            if path.resolve().is_relative_to(self.root) and is_media(path, self.watched_folder):
+            if (path.resolve().is_relative_to(self.root)
+                    and is_media(path, self.watched_folder, recursive=self.recursive,
+                                 exclude_dirs=self.exclude_dirs, exclude_patterns=self.exclude_patterns)):
                 self.submit(path)
         except (OSError, ValueError) as error:
             logger.warning('File event deferred to reconciliation error=%s', type(error).__name__)
@@ -511,9 +601,14 @@ class PhotoHandler(FileSystemEventHandler):
 
 
 class WatchSupervisor:
-    def __init__(self, root, submit, poll_interval=1):
+    def __init__(self, root, submit, poll_interval=1, *, recursive=True, exclude_dirs=(), exclude_patterns=()):
         self.root = Path(root)
-        self.handler = PhotoHandler(submit, root)
+        self.recursive = recursive
+        self.exclude_dirs = tuple(exclude_dirs)
+        self.exclude_patterns = tuple(exclude_patterns)
+        self.handler = PhotoHandler(
+            submit, root, recursive=recursive,
+            exclude_dirs=self.exclude_dirs, exclude_patterns=self.exclude_patterns)
         self.poll_interval = poll_interval
         self.observer = None
         self.identity = None
@@ -542,19 +637,89 @@ class WatchSupervisor:
                 return True
             self.stop()
             self.observer = Observer(timeout=self.poll_interval)
-            self.observer.schedule(self.handler, str(self.root), recursive=True)
+            self.observer.schedule(self.handler, str(self.root), recursive=self.recursive)
             self.observer.start()
             self.identity = identity
             self.generation += 1
             self.last_error = None
-            logger.info('Monitoring active folder=%s', self.root)
+            logger.info('Monitoring active folder=%s recursive=%s', self.root, self.recursive)
             return True
         except OSError as error:
             self.stop()
             if self.last_error != type(error).__name__:
                 self.last_error = type(error).__name__
-                logger.warning('Folder unavailable; reconnecting error=%s', self.last_error)
+                logger.warning('Folder unavailable; reconnecting folder=%s error=%s', self.root, self.last_error)
             return False
+
+
+class WatchPool:
+    """Manage independent WatchSupervisor instances and reconciliation schedules across roots."""
+
+    def __init__(self, roots, submit, poll_interval=1, *, recursive=True,
+                 exclude_dirs=(), exclude_patterns=()):
+        self.recursive = recursive
+        self.exclude_dirs = tuple(exclude_dirs)
+        self.exclude_patterns = tuple(exclude_patterns)
+        self.supervisors = [
+            WatchSupervisor(
+                root, submit, poll_interval=poll_interval, recursive=recursive,
+                exclude_dirs=self.exclude_dirs, exclude_patterns=self.exclude_patterns)
+            for root in roots
+        ]
+        self.next_scans = {supervisor.root: 0 for supervisor in self.supervisors}
+        self.healthy_by_root = {supervisor.root: False for supervisor in self.supervisors}
+
+    def check(self):
+        all_healthy = True
+        for supervisor in self.supervisors:
+            generation = supervisor.generation
+            healthy = supervisor.check()
+            self.healthy_by_root[supervisor.root] = healthy
+            if supervisor.generation != generation:
+                self.next_scans[supervisor.root] = 0
+            if not healthy:
+                all_healthy = False
+        return all_healthy
+
+    def reconcile_due(self, submit, stop_event, scan_interval, on_heartbeat=None):
+        now = time.monotonic()
+        heartbeat = now
+        for supervisor in self.supervisors:
+            if stop_event.is_set():
+                break
+            root = supervisor.root
+            if not self.healthy_by_root[root] or now < self.next_scans[root]:
+                continue
+            try:
+                for path in discover_files(
+                        root, recursive=self.recursive,
+                        exclude_dirs=self.exclude_dirs, exclude_patterns=self.exclude_patterns):
+                    if stop_event.is_set():
+                        break
+                    submit(path)
+                    if on_heartbeat is not None and time.monotonic() - heartbeat >= 5:
+                        on_heartbeat()
+                        heartbeat = time.monotonic()
+                if not stop_event.is_set():
+                    self.next_scans[root] = time.monotonic() + scan_interval
+            except OSError as error:
+                logger.warning('Reconciliation interrupted folder=%s error=%s', root, type(error).__name__)
+                self.healthy_by_root[root] = False
+                self.next_scans[root] = 0
+            now = time.monotonic()
+        return all(self.healthy_by_root.values())
+
+    def stop(self):
+        # Signal all observers first so shutdown does not serialize waits across folders.
+        observers = []
+        for supervisor in self.supervisors:
+            if supervisor.observer is not None:
+                supervisor.observer.stop()
+                observers.append(supervisor.observer)
+                supervisor.observer = None
+        for observer in observers:
+            if observer.ident is not None:
+                observer.join()
 
 
 def write_health(state_dir, healthy):
@@ -574,7 +739,7 @@ def healthcheck(state_dir, max_age=30):
 
 
 def run_service(config, client_factory, stop_event):
-    watched_folder = config.root
+    watched_folders = config.roots
     state_dir = config.state_dir
     write_health(state_dir, False)
     client = client_factory(auth_data=config.auth_data, timeout=config.request_timeout,
@@ -582,40 +747,33 @@ def run_service(config, client_factory, stop_event):
     store = StateStore(state_dir / 'uploads.db', scope=config.state_scope)
     processor = FileProcessor(
         client, store, delete_after_upload=config.delete_after_upload,
-        stop_event=stop_event, root=watched_folder,
+        stop_event=stop_event, roots=watched_folders,
+        recursive=config.recursive, exclude_dirs=config.exclude_dirs,
+        exclude_patterns=config.exclude_patterns,
         stable_seconds=config.stable_seconds, stability_timeout=config.stability_timeout,
         max_attempts=config.max_attempts, retry_base=config.retry_base, retry_max=config.retry_max,
         upload_threads=config.upload_threads, upload_batch_size=config.upload_batch_size)
     worker = Thread(target=processor.run, name='upload-worker', daemon=True)
-    supervisor = WatchSupervisor(watched_folder, processor.submit, config.poll_interval)
-    next_scan = 0
+    pool = WatchPool(
+        watched_folders, processor.submit, config.poll_interval,
+        recursive=config.recursive, exclude_dirs=config.exclude_dirs,
+        exclude_patterns=config.exclude_patterns)
     try:
         worker.start()
         logger.info(
-            'Service started folder=%s delete_after_upload=%s upload_threads=%s upload_batch_size=%s',
-            watched_folder, config.delete_after_upload, config.upload_threads, config.upload_batch_size)
+            'Service started folders=%s recursive=%s delete_after_upload=%s'
+            ' upload_threads=%s upload_batch_size=%s',
+            [str(folder) for folder in watched_folders], config.recursive,
+            config.delete_after_upload, config.upload_threads, config.upload_batch_size)
         while not processor.stop_event.is_set():
             if not worker.is_alive():
                 raise RuntimeError('Upload worker stopped unexpectedly')
-            generation = supervisor.generation
-            healthy = supervisor.check()
-            if supervisor.generation != generation:
-                next_scan = 0
-            if healthy and time.monotonic() >= next_scan:
-                try:
-                    heartbeat = time.monotonic()
-                    for path in discover_files(watched_folder):
-                        if processor.stop_event.is_set():
-                            break
-                        processor.submit(path)
-                        if time.monotonic() - heartbeat >= 5:
-                            write_health(state_dir, worker.is_alive())
-                            heartbeat = time.monotonic()
-                    next_scan = time.monotonic() + config.scan_interval
-                except OSError as error:
-                    logger.warning('Reconciliation interrupted error=%s', type(error).__name__)
-                    healthy = False
-                    next_scan = 0
+            healthy = pool.check()
+            healthy = pool.reconcile_due(
+                processor.submit, processor.stop_event, config.scan_interval,
+                on_heartbeat=lambda: write_health(
+                    state_dir, all(pool.healthy_by_root.values()) and worker.is_alive()),
+            ) and healthy
             write_health(state_dir, healthy and worker.is_alive())
             processor.stop_event.wait(5)
     finally:
@@ -625,7 +783,7 @@ def run_service(config, client_factory, stop_event):
         except OSError:
             logger.error('Could not update health during shutdown')
         deadline = time.monotonic() + config.shutdown_timeout
-        monitor_stop = Thread(target=supervisor.stop, name='monitor-shutdown', daemon=True)
+        monitor_stop = Thread(target=pool.stop, name='monitor-shutdown', daemon=True)
         monitor_stop.start()
         monitor_stop.join(timeout=max(0, deadline - time.monotonic()))
         if worker.ident is not None:
