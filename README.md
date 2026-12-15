@@ -52,7 +52,9 @@ is committed before removal, so a failed removal can be retried after restart
 without repeating the upload. Use a dedicated upload folder and keep backups.
 
 Changing the Google account, watched folder or deletion mode resets the local
-queue's scope and rescans the source. Files are confirmed remotely again before
+queue's scope and rescans the source. This includes adding or removing a folder
+in `WATCHED_FOLDERS` (reordering does not): every file in every watched folder
+is checked again, so the first run after the change can take a while. Files are confirmed remotely again before
 they can be removed under a newly enabled deletion setting. Refreshing credentials
 for the same account preserves the queue. Remote hash checks avoid duplicate uploads.
 
