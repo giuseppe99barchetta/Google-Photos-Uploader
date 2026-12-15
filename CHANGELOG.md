@@ -5,11 +5,9 @@
 
 ### Features
 
-* add concurrent batch uploads and versioned SQLite migrations ([8abadc7](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/8abadc734de3db1040c1602c3802993eca2d0b67))
-* add concurrent batch uploads and versioned SQLite migrations ([6156045](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/61560456f57f0ea2e4055522722f126e9cf0c95f))
+* add concurrent batch uploads and versioned SQLite migrations ([#10](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/pull/10)) ([6156045](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/61560456f57f0ea2e4055522722f126e9cf0c95f))
 * add MKV support for uploads and tests ([aad30e6](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/aad30e6b812845a3e90dc29ab174877a624d93d0))
-* add multi-folder monitoring, recursive toggle, and path exclusions ([b71e241](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/b71e241c3b4e7edd6cabf62a9035dab8ed82a024))
-* add multi-folder monitoring, recursive toggle, and path exclusions ([71b0e15](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/71b0e15a12cff5c35a0b2b35234b692930d7ec5c))
+* add multi-folder monitoring, recursive toggle, and path exclusions ([#11](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/pull/11)) ([71b0e15](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/71b0e15a12cff5c35a0b2b35234b692930d7ec5c))
 * add redacted operational logs and graceful signal shutdown ([2056c24](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/2056c241eb32bd0aed4d245ea185605c20a9bd64))
 * enhance file handling by skipping hidden/system files and improving stability checks ([7c5863a](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/7c5863a36405e859c725a2b83ea0ac70cd0e9870))
 * expand supported media types and improve MIME type registration [#9](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/issues/9) ([5f0451d](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/5f0451ddf9099d85cd18b6cac7fe1a4ffe0a8b0f))
@@ -35,9 +33,8 @@
 * add README hero image and generation prompt ([85b0618](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/85b06188ddf378535a55b61a485f6f598290bdd8))
 * explain safe file handling recovery and configurable Compose options ([1279662](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/127966234ecf9b8b4cac665249b92f9f423db5ef))
 * load private Compose overrides explicitly and ignore local settings ([d797b93](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/d797b93f66f97886f9b4805394a3463332913924))
-* note that changing WATCHED_FOLDERS resets the queue scope ([1786896](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/1786896f885ab26642cb5679b922b4b56d1a254f))
-* note that changing WATCHED_FOLDERS resets the queue scope ([79b9ed8](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/79b9ed8fd886f2dfb522945f928f14995d5973de))
-* update README [skip bump] ([3c54dd0](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/3c54dd02d1a752cb311ec370c4343bc141a5916a))
+* note that changing WATCHED_FOLDERS resets the queue scope ([#12](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/pull/12)) ([79b9ed8](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/79b9ed8fd886f2dfb522945f928f14995d5973de))
+* update README ([3c54dd0](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/commit/3c54dd02d1a752cb311ec370c4343bc141a5916a))
 
 
 ### Build
