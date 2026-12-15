@@ -1,0 +1,28 @@
+name: Retarget pull requests to dev
+
+# main stays the default branch for visitors and releases; contributions go to dev.
+on:
+  pull_request_target:
+    types: [opened, reopened]
+    branches: [main]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  retarget:
+    # Release merges from dev and release-please PRs belong on main.
+    if: >-
+      ${{ !(github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.pull_request.head.ref == 'dev'
+      || startsWith(github.event.pull_request.head.ref, 'release-please--'))) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Change base to dev
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh api -X PATCH "repos/$REPO/pulls/$PR" -f base=dev > /dev/null
+          gh pr comment "$PR" --repo "$REPO" --body "Thanks for the contribution! Pull requests go to \`dev\`, so this one was retargeted there automatically. See [CONTRIBUTING.md](https://github.com/$REPO/blob/main/CONTRIBUTING.md)."
