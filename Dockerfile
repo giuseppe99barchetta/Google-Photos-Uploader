@@ -1,5 +1,5 @@
 # Stage 1: Build dependencies (multi-stage build)
-FROM python:3.11-alpine AS builder
+FROM python:3.13-alpine AS builder
 
 WORKDIR /app
 
@@ -13,7 +13,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
 # Stage 2: Final image
-FROM python:3.11-alpine
+FROM python:3.13-alpine
 
 # Copy dependencies from the build stage into a location readable by appuser
 COPY --from=builder /install /usr/local
