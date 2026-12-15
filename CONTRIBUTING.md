@@ -4,7 +4,8 @@ Thanks for helping improve Google Photos Uploader.
 
 ## Branches
 
-- `dev` collects upcoming changes. **Open pull requests against `dev`.**
+- `dev` is the default branch and collects upcoming changes. **Open pull
+  requests against `dev`.**
 - `main` holds what is ready for release. `dev` is merged into `main` when a
   release is prepared.
 

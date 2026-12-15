@@ -321,7 +321,14 @@ Tests use temporary files and fake credentials; they do not contact Google.
 They cover preservation, stability, reconciliation, persistent retries, cleanup
 recovery, polling, health, logging and shutdown. CI runs on Windows and Linux
 with Python 3.11 and 3.12, then runs the tests as the container runtime user.
-Publishing on the default branch or version tags waits for these checks.
+Publishing from `main`, `dev` or a release waits for these checks.
 
 For a direct run, set `AUTH_DATA` or `AUTH_DATA_FILE`, `WATCHED_FOLDER`, and a
 separate writable `STATE_DIR`, then run `python script_gphoto.py`.
+
+## Contributing and license
+
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Report
+security problems as described in [SECURITY.md](SECURITY.md).
+
+Released under the [MIT License](LICENSE).
