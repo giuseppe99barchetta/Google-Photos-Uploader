@@ -272,6 +272,7 @@ and in [CHANGELOG.md](CHANGELOG.md). Image tags on GHCR:
 | `1.2.3` | That exact release, never changes |
 | `1.2` / `1` | Latest patch / minor release in that line |
 | `latest`, `main` | Latest commit on `main`, may be unreleased |
+| `dev` | Latest commit on `dev`: upcoming changes for early testing, may break |
 
 To stay on stable releases, set the image in `docker-compose.yml` to a version
 tag such as `ghcr.io/giuseppe99barchetta/google-photos-uploader:1`.
