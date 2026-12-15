@@ -39,6 +39,14 @@ because the changelog and version numbers are generated from them:
 Mark a change that breaks existing setups with `!` (for example `feat!:`) or a
 `BREAKING CHANGE:` footer explaining how to migrate; it makes a major release.
 
+Pull requests into `dev` are squash-merged, and the **pull request title**
+becomes the commit message, so give it the same form (for example
+`feat: add album selection`).
+
+Maintainers merge `dev` into `main` with a merge commit, not a squash, and a
+title without a Conventional Commits prefix (for example `Merge dev for release`),
+so each change appears once in the changelog.
+
 ## Credentials
 
 Never include real `AUTH_DATA`, tokens, account emails or personal photos in
