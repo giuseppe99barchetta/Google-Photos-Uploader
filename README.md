@@ -261,6 +261,26 @@ Google rejects or revokes it.
 
 ---
 
+## Versions and releases
+
+Releases follow [Semantic Versioning](https://semver.org) and are listed, with
+their changelog, on the [Releases page](https://github.com/giuseppe99barchetta/Google-Photos-Uploader/releases)
+and in [CHANGELOG.md](CHANGELOG.md). Image tags on GHCR:
+
+| Tag | Follows |
+|---|---|
+| `1.2.3` | That exact release, never changes |
+| `1.2` / `1` | Latest patch / minor release in that line |
+| `latest`, `main` | Latest commit on `main`, may be unreleased |
+
+To stay on stable releases, set the image in `docker-compose.yml` to a version
+tag such as `ghcr.io/giuseppe99barchetta/google-photos-uploader:1`.
+
+Commits follow [Conventional Commits](https://www.conventionalcommits.org):
+`feat:` makes a minor release, `fix:` a patch, and `feat!:` or a
+`BREAKING CHANGE:` footer a major one. A Release PR with the next version and
+changelog stays open on GitHub; merging it publishes the release.
+
 ## Building and updating
 
 The default Compose file runs the published image. To apply local source changes:
