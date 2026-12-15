@@ -1,0 +1,4 @@
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/giuseppe99barchetta/Google-Photos-Uploader/security/advisories/new
+    about: Report security problems privately, not in a public issue.
