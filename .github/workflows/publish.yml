@@ -49,9 +49,29 @@ jobs:
           -v "${{ github.workspace }}/tests:/tests:ro"
           gphotos-uploader:test -B -m unittest discover -s /tests -v
 
+  release:
+    # Keeps a Release PR open with the next version and CHANGELOG; merging it tags and publishes the release.
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
   publish:
-    needs: container-test
-    if: ${{ github.event_name != 'pull_request' && !contains(github.event.head_commit.message, '[skip bump]') }}
+    needs: [container-test, release]
+    # release is skipped outside main pushes; publishing must still run then.
+    if: >-
+      ${{ !cancelled() && needs.container-test.result == 'success' && needs.release.result != 'failure'
+      && github.event_name != 'pull_request' && !contains(github.event.head_commit.message, '[skip bump]') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -74,6 +94,9 @@ jobs:
             type=ref,event=tag
             type=sha,format=long
             type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}},value=${{ needs.release.outputs.tag_name }},enable=${{ needs.release.outputs.release_created == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.release.outputs.tag_name }},enable=${{ needs.release.outputs.release_created == 'true' }}
+            type=semver,pattern={{major}},value=${{ needs.release.outputs.tag_name }},enable=${{ needs.release.outputs.release_created == 'true' }}
       - uses: docker/build-push-action@v6
         with:
           context: .
