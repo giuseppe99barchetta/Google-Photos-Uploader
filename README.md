@@ -23,9 +23,15 @@ are controlled by Google and may change; verify the results in your own account.
   Symbolic links are excluded.
 - Hidden and system names are skipped: anything whose file or folder name starts
   with `.`, `@` or `#` (macOS `._*` files, dot-folders, Synology `@eaDir` and
-  `#recycle`). Rename user folders that start with these characters.
-- A subfolder that cannot be read is logged and skipped; the rest of the folder is
-  still processed. Only an unreadable watched folder marks the service unhealthy.
+  `#recycle`). Rename user folders that start with these characters. Additional
+  subfolders or filename patterns can be excluded with `EXCLUDE_DIRS` and
+  `EXCLUDE_PATTERNS`, and subfolder traversal can be disabled with
+  `WATCH_RECURSIVE=false`.
+- Multiple non-overlapping folders can be monitored together via
+  `WATCHED_FOLDERS` (comma-separated). Each folder has its own polling observer
+  and reconciliation schedule; an unreadable watched folder marks the service
+  unhealthy while remaining healthy folders continue processing. A subfolder
+  that cannot be read is logged and skipped without marking the service unhealthy.
 - Nonempty files must remain unchanged for `STABLE_SECONDS` before uploading,
   counted from when the service first saw them, so an existing backlog is not
   delayed file by file. Ready files are submitted in batches of up to
@@ -102,6 +108,10 @@ runs read the same environment variables. Invalid values fail before workers sta
 | `AUTH_DATA` | empty | Complete authentication request; required unless using a file |
 | `AUTH_DATA_FILE` | empty | Container path to an authentication file; mutually exclusive with `AUTH_DATA` |
 | `PHOTO_FOLDER` | `./photos` | Host bind-mount source, used by Compose |
+| `WATCHED_FOLDERS` | empty | Optional comma-separated list of non-overlapping watched folders (overrides `WATCHED_FOLDER`) |
+| `WATCH_RECURSIVE` | `true` | Monitor and scan subdirectories (`true` or `false`) |
+| `EXCLUDE_DIRS` | empty | Optional comma-separated subdirectory names or relative paths to skip (case-insensitive) |
+| `EXCLUDE_PATTERNS` | empty | Optional comma-separated filename glob patterns to skip (case-insensitive, e.g. `*_thumb.jpg,*.part`) |
 | `DELETE_AFTER_UPLOAD` | `false` | Explicitly enable source deletion; accepts `true` or `false` |
 | `STABLE_SECONDS` | `5` | Time a nonempty file must remain unchanged |
 | `STABILITY_TIMEOUT` | `300` | Maximum wait for a stable file per attempt |
@@ -127,8 +137,11 @@ will be processed again after restart (GPMC deduplicates by hash so no data is
 lost, though larger batches can repeat more work).
 
 `WATCHED_FOLDER` and `STATE_DIR` default to `/data` and `/state` in the container.
-They must be separate, non-overlapping directories. Compose fixes them to match
-its mounts. For direct Python runs, set both to appropriate local paths.
+They must be separate, non-overlapping directories. When `WATCHED_FOLDERS` is set,
+every listed directory must be non-overlapping (with each other and with `STATE_DIR`),
+non-symlinked, and writable if `DELETE_AFTER_UPLOAD=true`; mount each extra folder
+into the container via `compose.override.yaml` when using Compose. For direct Python
+runs, set watched folders and `STATE_DIR` to appropriate local paths.
 `GP_AUTH_DATA` is also accepted for direct runs as a fallback to `AUTH_DATA`.
 
 ### Authentication from a mounted secret
